@@ -1,0 +1,2 @@
+bind -a lib /lib
+bind -a dis /dis
