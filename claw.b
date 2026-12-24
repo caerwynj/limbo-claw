@@ -1,19 +1,34 @@
 implement Agent;
 
+#
+# Claw — Minimal FreeHand-style Limbo agent for Inferno OS.
+#
+# Principles (inspired by Microsoft Research's FreeHand):
+#   1. Single tool: `shell` (Inferno sh) over the live 9P namespace.
+#   2. Ultra-minimal descriptive runtime prompt (no rigid workflows).
+#   3. Self-managed context: live turns live as files in /n/llm/<conn>/messages/
+#      (the model can inspect, rm, or `echo 'trim keep N' > /n/llm/<conn>/ctl`).
+#   4. Live meter appended to each tool result (turns, context %, cost, elapsed).
+#   5. Persistent SQLite3 transcript log via emu's built-in $Sqlite module.
+#
+# Usage: claw [-q] [-d dbpath] [llmconn]
+#
+
 include "sys.m";
-sys: Sys;
+	sys: Sys;
 include "draw.m";
-draw: Draw;
 include "bufio.m";
-bufio: Bufio;
-Iobuf: import bufio;
+	bufio: Bufio;
+	Iobuf: import bufio;
 include "string.m";
-str: String;
+	str: String;
 include "json.m";
-json: JSON;
-JValue: import json;
+	json: JSON;
+	JValue: import json;
 include "sh.m";
-sh: Sh;
+	sh: Sh;
+include "sqlite.m";
+	sqlite: Sqlite;
 
 Agent: module
 {
@@ -22,7 +37,7 @@ Agent: module
 
 Message: adt
 {
-	role: string;
+	role:    string;
 	content: string;
 };
 
@@ -44,11 +59,23 @@ ToolCall: adt
 };
 
 llmconn: string = "0";
+model_name: string = "";
 max_context: int = 1024*64;
+price_prompt: real = 0.0;
+price_completion: real = 0.0;
 skills: list of ref Skill = nil;
 quietmode: int = 0;
 use_native_tools: int = 0;
-last_turn: int = -1;
+
+# Session metering
+start_ms: int = 0;
+turn_count: int = 0;
+cum_cost: real = 0.0;
+
+# SQLite3 transcript database
+dbpath: string = "transcript.db";
+dbconn: ref Sqlite->Conn;
+session_id: int = 0;
 
 logf(s: string)
 {
@@ -66,7 +93,9 @@ init(ctxt: ref Draw->Context, argv: list of string)
 	json = load JSON JSON->PATH;
 	json->init(bufio);
 	sh = load Sh Sh->PATH;
+	sqlite = load Sqlite Sqlite->PATH;
 
+	start_ms = sys->millisec();
 
 	if(argv != nil)
 		argv = tl argv;
@@ -75,11 +104,14 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		argv = tl argv;
 		if(opt == "-q")
 			quietmode = 1;
+		else if(opt == "-d" && argv != nil) {
+			dbpath = hd argv;
+			argv = tl argv;
+		}
 	}
 	if(argv != nil) {
 		llmconn = hd argv;
-	}
-	else {
+	} else {
 		cfd := sys->open("/n/llm/clone", Sys->OREAD);
 		if(cfd == nil) {
 			logf(sys->sprint("Error: Could not open /n/llm/clone: %r\n"));
@@ -88,7 +120,7 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		buf := array[32] of byte;
 		n := sys->read(cfd, buf, len buf);
 		if(n > 0)
-			llmconn = string buf[0:n];
+			llmconn = trimws(string buf[0:n]);
 		else {
 			logf("Error reading /n/llm/clone\n");
 			return;
@@ -96,29 +128,35 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		logf("Acquired active session connection from clone.\n");
 	}
 
-	logf(sys->sprint("Starting Agent loop on connection /n/llm/%s\n", llmconn));
+	logf(sys->sprint("Starting Claw on /n/llm/%s (transcript db: %s)\n", llmconn, dbpath));
 
 	fetch_info();
 	load_skills();
+	db_init();
 
 	use_native_tools = (sys->stat(sys->sprint("/n/llm/%s/tools", llmconn)).t0 >= 0 &&
 		sys->stat(sys->sprint("/n/llm/%s/messages", llmconn)).t0 >= 0);
 
 	sys_prompt := build_system_prompt();
-	if(quietmode) {
-		if(use_native_tools)
-			sys_prompt += "\n\n## Voice Output Mode\nYou are responding via a voice interface. Use your tools to inspect or control anything in the Inferno namespace (/mnt/registry, /n/worktop, /n/audio, /n/camera, /n/tts, /n/stt, etc.) before answering. When all tool calls are done, output your final spoken reply as 1 to 3 concise plain spoken sentences without markdown, asterisks, or bullet points.\n";
-		else
-			sys_prompt += "\n\n## Voice Output Mode\nYou are responding via a voice interface. Whenever the user asks to inspect or control anything in the Inferno namespace (/mnt/registry, /n/worktop, /n/audio, /n/camera, /n/tts, /n/stt, etc.), IMMEDIATELY invoke tools using ```json blocks first (never just announce that you will check or do something without a tool call). Only AFTER all tool calls finish, output your final spoken reply as 1 to 3 concise plain spoken sentences without markdown, asterisks, or bullet points.\n";
-	}
 	if(use_native_tools) {
 		send_reset();
 		if(!setup_native_session(sys_prompt)) {
-			logf("Warning: failed to set up native llmfs tools session; falling back to data mode.\n");
+			logf("Warning: native llmfs session setup failed; falling back to data mode.\n");
 			use_native_tools = 0;
 		}
 	}
+
 	agent_loop(ctxt, sys_prompt);
+	db_close();
+}
+
+trimws(s: string): string
+{
+	while(len s > 0 && (s[0] == ' ' || s[0] == '\t' || s[0] == '\n' || s[0] == '\r'))
+		s = s[1:];
+	while(len s > 0 && (s[len s - 1] == ' ' || s[len s - 1] == '\t' || s[len s - 1] == '\n' || s[len s - 1] == '\r'))
+		s = s[:len s - 1];
+	return s;
 }
 
 fetch_info()
@@ -127,72 +165,195 @@ fetch_info()
 	if(fd == nil)
 		return;
 
-	buf := array[1024] of byte;
+	buf := array[2048] of byte;
 	n := sys->read(fd, buf, len buf);
-	if(n > 0) {
-		content := string buf[0:n];
-		(num_lines, lines) := sys->tokenize(content, "\n");
-		while(lines != nil) {
-			line := hd lines;
-			if(len line > 15 && line[0:15] == "context_length:") {
-				val := line[15:];
-				while(len val > 0 && (val[0] == ' ' || val[0] == '\t'))
-					val = val[1:];
-				max_context = int val;
-				logf(sys->sprint("Loaded context length: %d\n", max_context));
-				break;
-			}
-			lines = tl lines;
+	if(n <= 0)
+		return;
+	content := string buf[0:n];
+	(nil, lines) := sys->tokenize(content, "\n");
+	for(; lines != nil; lines = tl lines) {
+		line := hd lines;
+		(k, vr) := str->splitstrl(line, ":");
+		if(vr == nil || len vr <= 1)
+			continue;
+		v := trimws(vr[1:]);
+		case k {
+		"model" =>
+			model_name = v;
+		"context_length" =>
+			max_context = int v;
+			logf(sys->sprint("Loaded model %s (context_length: %d)\n", model_name, max_context));
+		"pricing_prompt" =>
+			price_prompt = real v;
+		"pricing_completion" =>
+			price_completion = real v;
 		}
 	}
 }
 
+# --- SQLite3 transcript persistence ($Sqlite) ---------------------------
+
+db_exec(sql: string): int
+{
+	if(dbconn == nil)
+		return 0;
+	(stmt, rc) := sqlite->prepare(dbconn, sql);
+	if(rc != Sqlite->OK || stmt == nil) {
+		logf(sys->sprint("[sqlite] prepare failed (rc=%d): %s\n", rc, sql));
+		return 0;
+	}
+	src := sqlite->step(stmt);
+	sqlite->finalize(stmt);
+	return src == Sqlite->DONE || src == Sqlite->ROW;
+}
+
+db_init()
+{
+	if(sqlite == nil) {
+		logf("[sqlite] $Sqlite module unavailable; transcript logging disabled.\n");
+		return;
+	}
+	(conn, rc) := sqlite->open(dbpath);
+	if(rc != Sqlite->OK || conn == nil) {
+		logf(sys->sprint("[sqlite] open %s failed (rc=%d)\n", dbpath, rc));
+		return;
+	}
+	dbconn = conn;
+
+	db_exec(
+		"CREATE TABLE IF NOT EXISTS sessions (" +
+		"id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+		"started_ms INTEGER, " +
+		"model TEXT, " +
+		"llmconn TEXT, " +
+		"mode TEXT)"
+	);
+	db_exec(
+		"CREATE TABLE IF NOT EXISTS turns (" +
+		"id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+		"session_id INTEGER, " +
+		"turn_index INTEGER, " +
+		"ts_ms INTEGER, " +
+		"role TEXT, " +
+		"content TEXT, " +
+		"tool_calls TEXT, " +
+		"tool_call_id TEXT, " +
+		"finish_reason TEXT, " +
+		"elapsed_ms INTEGER, " +
+		"est_tokens INTEGER, " +
+		"est_cost REAL)"
+	);
+	db_exec(
+		"CREATE VIRTUAL TABLE IF NOT EXISTS turns_fts USING fts5(" +
+		"role, content, tool_calls, content='turns', content_rowid='id')"
+	);
+	db_exec(
+		"CREATE TRIGGER IF NOT EXISTS turns_ai AFTER INSERT ON turns BEGIN " +
+		"INSERT INTO turns_fts(rowid, role, content, tool_calls) " +
+		"VALUES (new.id, new.role, new.content, new.tool_calls); END"
+	);
+
+	mode := "interactive";
+	if(quietmode)
+		mode = "voice";
+
+	(stmt, prc) := sqlite->prepare(dbconn,
+		"INSERT INTO sessions (started_ms, model, llmconn, mode) VALUES (?, ?, ?, ?)");
+	if(prc == Sqlite->OK && stmt != nil) {
+		sqlite->bind_int(stmt, 1, start_ms);
+		sqlite->bind_text(stmt, 2, model_name);
+		sqlite->bind_text(stmt, 3, llmconn);
+		sqlite->bind_text(stmt, 4, mode);
+		sqlite->step(stmt);
+		sqlite->finalize(stmt);
+	}
+
+	(qstmt, qrc) := sqlite->prepare(dbconn, "SELECT last_insert_rowid()");
+	if(qrc == Sqlite->OK && qstmt != nil) {
+		if(sqlite->step(qstmt) == Sqlite->ROW)
+			session_id = sqlite->column_int(qstmt, 0);
+		sqlite->finalize(qstmt);
+	}
+	logf(sys->sprint("[sqlite] session %d opened in %s\n", session_id, dbpath));
+}
+
+db_log_turn(turn_idx: int, role, content, tool_calls, tool_call_id, finish_reason: string, elapsed_ms, est_toks: int, cost: real)
+{
+	if(dbconn == nil)
+		return;
+	(stmt, rc) := sqlite->prepare(dbconn,
+		"INSERT INTO turns (session_id, turn_index, ts_ms, role, content, tool_calls, tool_call_id, finish_reason, elapsed_ms, est_tokens, est_cost) " +
+		"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+	if(rc != Sqlite->OK || stmt == nil)
+		return;
+	if(content == nil)
+		content = "";
+	if(tool_calls == nil)
+		tool_calls = "";
+	if(tool_call_id == nil)
+		tool_call_id = "";
+	if(finish_reason == nil)
+		finish_reason = "";
+	sqlite->bind_int(stmt, 1, session_id);
+	sqlite->bind_int(stmt, 2, turn_idx);
+	sqlite->bind_int(stmt, 3, sys->millisec());
+	sqlite->bind_text(stmt, 4, role);
+	sqlite->bind_text(stmt, 5, content);
+	sqlite->bind_text(stmt, 6, tool_calls);
+	sqlite->bind_text(stmt, 7, tool_call_id);
+	sqlite->bind_text(stmt, 8, finish_reason);
+	sqlite->bind_int(stmt, 9, elapsed_ms);
+	sqlite->bind_int(stmt, 10, est_toks);
+	sqlite->bind_real(stmt, 11, cost);
+	sqlite->step(stmt);
+	sqlite->finalize(stmt);
+}
+
+db_close()
+{
+	if(dbconn != nil) {
+		sqlite->close(dbconn);
+		dbconn = nil;
+	}
+}
+
+# --- Prompt & Skills ----------------------------------------------------
+
 build_system_prompt(): string
 {
-	logf("Reading SOUL.md...\n");
 	soul := read_clawfile("SOUL.md");
-	if(soul == nil || len soul == 0)
-		soul = "You are Claw, a Limbo-native agent running on Inferno OS. You think in namespaces and 9P: most services you use — IRC, auth, registry, other LLMs — appear as fileservers mounted somewhere in /n or /mnt. Prefer reading, writing, and cat'ing files over bespoke protocols.";
-
-	logf("Reading tools.md...\n");
-	tools_doc := read_clawfile("tools.md");
-	if(tools_doc == nil || len tools_doc == 0) {
-		tools_doc = "## Tools\n\n" +
-			"- **read**(path, offset?, limit?) — read lines from a file\n" +
-			"- **write**(path, content) — overwrite a file (creates dirs as needed)\n" +
-			"- **edit**(path, oldText, newText) — single-occurrence replacement\n" +
-			"- **multi_edit**(path, edits: [{oldText,newText}]) — batch replacements\n" +
-			"- **shell**(command, timeout?) — run an Inferno sh command; stdout+stderr captured\n" +
-			"- **ls**(path) — list a directory (or stat a file)\n" +
-			"- **glob**(dir, pattern) — recursive filename match under dir\n" +
-			"- **grep**(pattern, path) — grep -n <pattern> <path>\n" +
-			"- **skill**(name, args?) — load a skill's instructions into your context for on-demand guidance\n";
+	if(soul == nil || len soul == 0) {
+		soul =
+			"You are Claw, an agent running inside a minimal Inferno OS loop: one loop sends this conversation to you, executes the `shell` commands you call, and returns their stdout and stderr. Nothing else is decided for you.\n\n" +
+			"Tool: `shell` (Inferno sh). Everything in Inferno is a file in the 9P namespace (/mnt/registry, /n/*, /lib, /man). Use single quotes '...' (not double quotes) in Inferno sh for strings containing `=` or `#`.";
 	}
+
+	runtime := sys->sprint(
+		"\n\nRuntime:\n" +
+		"- Live editable context: /n/llm/%s/messages/ (turn dirs 0, 1, ... with role, content, tool_calls). You can inspect or prune your own context with `rm /n/llm/%s/messages/<n>` or `echo 'trim keep N' > /n/llm/%s/ctl`.\n" +
+		"- Persistent transcript (SQLite3 + FTS5): %s (tables: sessions, turns, turns_fts; query with `sql %s \"SELECT ...\"` or full-text search `turns_fts MATCH '...'`).\n" +
+		"- Meter: each tool result ends with `[meter: turns=N ctx=~T/M (P%%) cost=~$C elapsed=Es]`.",
+		llmconn, llmconn, llmconn, dbpath, dbpath
+	);
 
 	idx := "";
 	if(skills != nil) {
-		idx = "\n## Available skills\n\n" +
-			"Skills are scoped capability guides. When the user's request matches a skill's description, invoke `skill` with its name to receive the skill's full instructions, then act on them.\n\n";
-		ss := skills;
-		while(ss != nil) {
+		idx = "\n\nReference guides in /lib/claw/skills/ (read with `cat` when relevant):\n";
+		for(ss := skills; ss != nil; ss = tl ss) {
 			sk := hd ss;
-			idx += sys->sprint("- **%s** — %s", sk.name, sk.description);
-			if(len sk.trigger > 0)
-				idx += sys->sprint(" _(trigger: %s)_", sk.trigger);
-			idx += "\n";
-			ss = tl ss;
+			idx += sys->sprint("- %s — %s\n", sk.path, sk.description);
 		}
 	}
 
+	voice := "";
+	if(quietmode)
+		voice = "\n\nVoice mode: run any `shell` commands needed first, then give your final reply as 1 to 3 concise plain spoken sentences with no markdown, asterisks, or bullet points.\n";
+
 	if(use_native_tools)
-		return soul + "\n\n" + idx;
+		return soul + runtime + idx + voice;
 
-	proto := "\n\n## Tool-call protocol\n\n" +
-		"To invoke a tool, output a raw JSON block wrapped in exactly ```json and ```:\n" +
-		"```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls /n\"}}\n```\n" +
-		"Only one tool call per turn. Do NOT merely narrate what you plan to do — if a tool is needed, emit the ```json block immediately. After the tool result arrives as a `<tool_result>` message, continue the task.\n";
-
-	return soul + "\n\n" + tools_doc + idx + proto;
+	proto := "\n\nTo call `shell`, output a single JSON block:\n```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls /n\"}}\n```\n";
+	return soul + runtime + idx + voice + proto;
 }
 
 read_clawfile(name: string): string
@@ -213,10 +374,8 @@ load_skills()
 	if(fd == nil) {
 		dir = "./skills";
 		fd = sys->open(dir, Sys->OREAD);
-		if(fd == nil) {
-			logf("No skills directory at /lib/claw/skills or ./skills.\n");
+		if(fd == nil)
 			return;
-		}
 	}
 
 	paths: list of string = nil;
@@ -234,7 +393,7 @@ load_skills()
 
 	count := 0;
 	names := "";
-	while(paths != nil) {
+	for(; paths != nil; paths = tl paths) {
 		sk := load_skill_file(hd paths);
 		if(sk != nil) {
 			skills = sk :: skills;
@@ -243,13 +402,9 @@ load_skills()
 			names += sk.name;
 			count++;
 		}
-		paths = tl paths;
 	}
-
-	if(count == 0)
-		logf(sys->sprint("Skills directory %s is empty.\n", dir));
-	else
-		logf(sys->sprint("Loaded %d skills from %s: %s\n", count, dir, names));
+	if(count > 0)
+		logf(sys->sprint("Discovered %d guides in %s: %s\n", count, dir, names));
 }
 
 load_skill_file(path: string): ref Skill
@@ -263,9 +418,8 @@ load_skill_file(path: string): ref Skill
 	while(j >= 0 && base[j] != '/')
 		j--;
 	base = base[j+1:];
-	bl := len base;
-	if(bl > 3 && base[bl-3:] == ".md")
-		base = base[0:bl-3];
+	if(len base > 3 && base[len base - 3:] == ".md")
+		base = base[0:len base - 3];
 
 	name := base;
 	description := "";
@@ -279,15 +433,11 @@ load_skill_file(path: string): ref Skill
 		if(tail != nil && len tail > 0) {
 			body = tail[5:];
 			(nil, lines) := sys->tokenize(head, "\n");
-			while(lines != nil) {
+			for(; lines != nil; lines = tl lines) {
 				line := hd lines;
 				(k, vr) := str->splitstrl(line, ":");
 				if(vr != nil && len vr > 0) {
-					v := vr[1:];
-					while(len v > 0 && (v[0] == ' ' || v[0] == '\t'))
-						v = v[1:];
-					while(len v > 0 && (v[len v - 1] == ' ' || v[len v - 1] == '\t' || v[len v - 1] == '\r'))
-						v = v[0:len v - 1];
+					v := trimws(vr[1:]);
 					case k {
 					"name" =>
 						if(len v > 0)
@@ -301,25 +451,66 @@ load_skill_file(path: string): ref Skill
 							userinvocable = 1;
 					}
 				}
-				lines = tl lines;
 			}
 		}
 	}
-
 	return ref Skill(name, description, trigger, userinvocable, body, path);
 }
 
 find_skill(name: string): ref Skill
 {
-	ss := skills;
-	while(ss != nil) {
-		sk := hd ss;
-		if(sk.name == name)
-			return sk;
-		ss = tl ss;
-	}
+	for(ss := skills; ss != nil; ss = tl ss)
+		if((hd ss).name == name)
+			return hd ss;
 	return nil;
 }
+
+# --- Meter --------------------------------------------------------------
+
+estimate_context_tokens(): int
+{
+	if(!use_native_tools)
+		return 0;
+	base := sys->sprint("/n/llm/%s", llmconn);
+	chars := 0;
+	(sp, nil) := read_all(base + "/system");
+	if(sp != nil)
+		chars += len sp;
+
+	mdir := base + "/messages";
+	fd := sys->open(mdir, Sys->OREAD);
+	if(fd == nil)
+		return chars / 4;
+	for(;;) {
+		(n, a) := sys->dirread(fd);
+		if(n <= 0)
+			break;
+		for(i := 0; i < len a; i++) {
+			nm := a[i].name;
+			if(nm == "clone")
+				continue;
+			(c, nil) := read_all(mdir + "/" + nm + "/content");
+			if(c != nil)
+				chars += len c + 24;
+			(tc, nil) := read_all(mdir + "/" + nm + "/tool_calls");
+			if(tc != nil)
+				chars += len tc;
+		}
+	}
+	return chars / 4;
+}
+
+format_meter(ctx_toks: int): string
+{
+	elapsed_s := real (sys->millisec() - start_ms) / 1000.0;
+	pct := 0;
+	if(max_context > 0)
+		pct = (ctx_toks * 100) / max_context;
+	return sys->sprint("[meter: turns=%d ctx=~%d/%d (%d%%) cost=~$%.5f elapsed=%.1fs]",
+		turn_count, ctx_toks, max_context, pct, cum_cost, elapsed_s);
+}
+
+# --- Main Agent Loop ----------------------------------------------------
 
 agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 {
@@ -336,16 +527,29 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 			input = input[0:len input - 1];
 		if(input == "exit" || input == "quit")
 			break;
+		if(len input == 0)
+			continue;
 
-		if(len input > 0 && input[0] == '!') {
-			cmd := input[1:];
-			err := sh->system(ctxt, cmd);
+		# Local shell escape
+		if(input[0] == '!') {
+			err := sh->system(ctxt, input[1:]);
 			if(err != nil)
-				sys->print("! %s\n", err);
+				logf(sys->sprint("! %s\n", err));
 			continue;
 		}
 
-		if(len input > 0 && input[0] == '/') {
+		# Reset conversation context
+		if(input == "/reset") {
+			send_reset();
+			history = nil;
+			if(use_native_tools)
+				setup_native_session(sys_prompt);
+			logf("[reset]\n");
+			continue;
+		}
+
+		# User-invocable /skill shortcut
+		if(input[0] == '/') {
 			rest := input[1:];
 			sp := 0;
 			while(sp < len rest && rest[sp] != ' ' && rest[sp] != '\t')
@@ -356,22 +560,7 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 				sargs = rest[sp+1:];
 			sk := find_skill(sname);
 			if(sk == nil || !sk.userinvocable) {
-				sys->print("No invocable skill '%s'. Available: ", sname);
-				ss := skills;
-				first := 1;
-				while(ss != nil) {
-					s2 := hd ss;
-					if(s2.userinvocable) {
-						if(!first)
-							sys->print(", ");
-						sys->print("%s", s2.name);
-						first = 0;
-					}
-					ss = tl ss;
-				}
-				if(first)
-					sys->print("(none)");
-				sys->print("\n");
+				logf(sys->sprint("No invocable skill '%s'.\n", sname));
 				continue;
 			}
 			input = "[/skill: " + sk.name + "]\n" + sk.body;
@@ -387,24 +576,32 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 			}
 			write_field(ut, "role", "user");
 			write_field(ut, "content", input);
-			last_turn = ut;
-			log_transcript("user: " + input);
+			turn_count++;
+			db_log_turn(ut, "user", input, "", "", "", 0, len input / 4, cum_cost);
 
 			for(;;) {
-				logf("[Trace] Sending native llmfs request...\n");
+				t0 := sys->millisec();
+				prompt_toks := estimate_context_tokens();
+				asst := next_free_turn();
 				err := write_full(sys->sprint("/n/llm/%s/ctl", llmconn), "send");
 				if(err != nil) {
 					logf(sys->sprint("Error: ctl send failed: %s\n", err));
 					break;
 				}
-				asst := last_turn + 1;
 				finish := read_field(asst, "finish_reason");
 				content := read_field(asst, "content");
-				last_turn = asst;
-				log_transcript("assistant: " + content);
+				tc_text := "";
+				if(finish == "tool_calls")
+					tc_text = read_field(asst, "tool_calls");
+
+				dt := sys->millisec() - t0;
+				comp_toks := (len content + len tc_text) / 4;
+				cum_cost += real prompt_toks * price_prompt + real comp_toks * price_completion;
+				turn_count++;
+				ctx_now := estimate_context_tokens();
+				db_log_turn(asst, "assistant", content, tc_text, "", finish, dt, ctx_now, cum_cost);
 
 				if(finish == "tool_calls") {
-					tc_text := read_field(asst, "tool_calls");
 					(calls, perr) := parse_tool_calls(tc_text);
 					if(perr != nil) {
 						logf(sys->sprint("[tool_calls parse error: %s]\n", perr));
@@ -412,9 +609,20 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 					}
 					for(cl := calls; cl != nil; cl = tl cl) {
 						call := hd cl;
-						logf(sys->sprint("[tool] %s\n", call.name));
-						res := dispatch_tool(ctxt, call.name, call.args);
-						logf(sys->sprint("Result:\n%s\n", res));
+						cmd := get_string_arg(call.args, "command");
+						timeout := get_int_arg(call.args, "timeout", 0);
+						logf(sys->sprint("[shell] %s\n", cmd));
+						t1 := sys->millisec();
+						res := "";
+						if(call.name == "shell" && cmd != nil)
+							res = tool_shell(ctxt, cmd, timeout);
+						else
+							res = sys->sprint("Error: only `shell` tool is available (got %q)", call.name);
+						res_dt := sys->millisec() - t1;
+						meter := format_meter(estimate_context_tokens());
+						res_with_meter := res + "\n" + meter;
+						logf(sys->sprint("%s\n", meter));
+
 						tt := alloc_turn();
 						if(tt < 0) {
 							logf("Error: could not allocate tool turn\n");
@@ -422,465 +630,94 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 						}
 						write_field(tt, "role", "tool");
 						write_field(tt, "tool_call_id", call.id);
-						write_field(tt, "content", res);
-						last_turn = tt;
+						write_field(tt, "content", res_with_meter);
+						turn_count++;
+						db_log_turn(tt, "tool", res, "", call.id, "", res_dt, estimate_context_tokens(), cum_cost);
 					}
 					continue;
 				}
 
-				if(quietmode)
+				if(quietmode) {
 					sys->print("%s\n<<<CLAW_END>>>\n", content);
-				else
-					sys->print("%s\n", content);
+					logf(sys->sprint("%s\n", format_meter(ctx_now)));
+				} else {
+					sys->print("%s\n%s\n", content, format_meter(ctx_now));
+				}
 				break;
 			}
 			continue;
 		}
 
+		# Fallback single-file /n/llm/<conn>/data mode
 		history = append_msg(history, ref Message("user", input));
+		turn_count++;
+		db_log_turn(turn_count, "user", input, "", "", "", 0, len input / 4, cum_cost);
 
 		for(;;) {
-			logf("[Trace] Enforcing context limit...\n");
-			history = enforce_context_limit(sys_prompt, history);
-
+			t0 := sys->millisec();
+			prompt := build_legacy_prompt(sys_prompt, history);
 			outpath := sys->sprint("/n/llm/%s/data", llmconn);
-
-			logf("[Trace] Sending reset to ctl...\n");
 			send_reset();
-
-			logf("[Trace] Building prompt...\n");
-			prompt := build_prompt(sys_prompt, history);
-			logf("[Trace] Opening data file for writing...\n");
-			fd := sys->open(outpath, Sys->OWRITE);
-			if(fd != nil) {
-				logf("[Trace] Writing prompt to data via bufio...\n");
-				bfd := bufio->fopen(fd, Sys->OWRITE);
-				if(bfd != nil) {
-					bfd.puts(prompt);
-					bfd.flush();
-					bfd.close();
-				}
-				fd = nil;
-				logf("[Trace] Logging transcript...\n");
-				log_transcript(prompt);
-			}
-			else {
-				logf(sys->sprint("Error writing to data file: %r\n"));
+			if(write_full(outpath, prompt) != nil) {
+				logf(sys->sprint("Error writing to %s: %r\n", outpath));
 				break;
 			}
-
-			logf("[Trace] Pumping assistant...\n");
-			(tool_called, asst_msg, tool_res) := pump_assistant(ctxt, outpath);
-			logf(sys->sprint("[Trace] Pump completed. tool_called: %d\n", tool_called));
-			
+			(tool_called, asst_msg, tool_res) := pump_legacy(ctxt, outpath);
+			dt := sys->millisec() - t0;
+			turn_count++;
+			db_log_turn(turn_count, "assistant", asst_msg, "", "", "", dt, len prompt / 4, cum_cost);
 			if(len asst_msg > 0)
 				history = append_msg(history, ref Message("assistant", asst_msg));
-
 			if(!tool_called) {
 				if(quietmode)
 					sys->print("%s\n<<<CLAW_END>>>\n", asst_msg);
 				break;
 			}
-
-			logf("[Trace] Appending tool result to user history...\n");
 			history = append_msg(history, ref Message("user", "\n<tool_result>\n" + tool_res + "\n</tool_result>\n"));
+			db_log_turn(turn_count, "tool", tool_res, "", "", "", 0, len tool_res / 4, cum_cost);
 		}
 	}
 }
 
-pump_assistant(ctxt: ref Draw->Context, outpath: string): (int, string, string)
-{
-	afd := bufio->fopen(sys->open(outpath, Sys->OREAD), Sys->OREAD);
-	if(afd == nil) {
-		logf(sys->sprint("Error: Could not open assistant output file %s: %r\n", outpath));
-		return (0, "", "");
-	}
-
-	capture_mode := 0;
-	json_buf := "";
-	full_msg := "";
-
-	for(;;) {
-		buf := array[1] of byte;
-		n := afd.read(buf, 1);
-		if(n <= 0)
-			break;
-
-		charstr := string buf[0:1];
-		full_msg += charstr;
-
-		if(capture_mode) {
-			json_buf += charstr;
-
-			# Check for ending ``` (or </tool_call> as a fallback)
-			if(len json_buf >= 3 && json_buf[len json_buf - 3:] == "```") {
-				capture_mode = 0;
-				json_body := json_buf[0:len json_buf - 3];
-				afd.close();
-				afd = nil;
-				res := execute_tool(ctxt, json_body);
-				return (1, full_msg, res);
-			}
-			else if(len json_buf >= 12 && json_buf[len json_buf - 12:] == "</tool_call>") {
-				capture_mode = 0;
-				json_body := json_buf[0:len json_buf - 12];
-				afd.close();
-				afd = nil;
-				res := execute_tool(ctxt, json_body);
-				return (1, full_msg, res);
-			}
-		}
-		else {
-			json_buf += charstr;
-			if(len json_buf > 15)
-				json_buf = json_buf[1:];
-
-			if(len json_buf >= 7 && json_buf[len json_buf - 7:] == "```json") {
-				capture_mode = 1;
-				json_buf = "";
-			}
-			else if(len json_buf >= 11 && json_buf[len json_buf - 11:] == "<tool_call>") {
-				capture_mode = 1;
-				json_buf = "";
-			}
-			else if(len json_buf >= 12 && json_buf[len json_buf - 12:] == "```tool_call") {
-				capture_mode = 1;
-				json_buf = "";
-			}
-
-			if(!capture_mode && !quietmode) {
-				sys->print("%s", charstr);
-			}
-		}
-	}
-	afd.close();
-	afd = nil;
-	return (0, full_msg, "");
-}
-
-execute_tool(ctxt: ref Draw->Context, tool_json: string): string
-{
-	logf("\n[Executing tool call]\n");
-	b := bufio->aopen(array of byte tool_json);
-	if(b == nil) {
-		return "Failed to open JSON buffer";
-	}
-
-	(jv, err) := json->readjson(b);
-	if(jv == nil) {
-		return sys->sprint("JSON parsing failed: %s", err);
-	}
-
-	name_val := jv.get("name");
-	if(name_val == nil ||!name_val.isstring()) {
-		return "Tool call missing valid 'name' field";
-	}
-	name := "";
-	pick v := name_val {
-	String =>
-		name = v.s;
-	}
-
-	args_val := jv.get("arguments");
-	if(args_val == nil ||!args_val.isobject()) {
-		return "Tool call missing 'arguments' object";
-	}
-
-	result := dispatch_tool(ctxt, name, args_val);
-	logf(sys->sprint("Result:\n%s\n", result));
-	return result;
-}
-
-dispatch_tool(ctxt: ref Draw->Context, name: string, args_val: ref JValue): string
-{
-	result := "";
-
-	case name {
-	"read" =>
-		path := get_string_arg(args_val, "path");
-		offset := get_int_arg(args_val, "offset", 1);
-		limit := get_int_arg(args_val, "limit", 2000);
-		if(path == nil)
-			result = "Error: missing 'path' argument";
-		else
-			result = tool_read(path, offset, limit);
-	"write" =>
-		path := get_string_arg(args_val, "path");
-		content := get_string_arg(args_val, "content");
-		if(path == nil || content == nil)
-			result = "Error: missing 'path' or 'content' argument";
-		else
-			result = tool_write(path, content);
-	"edit" =>
-		path := get_string_arg(args_val, "path");
-		oldText := get_string_arg(args_val, "oldText");
-		newText := get_string_arg(args_val, "newText");
-		if(path == nil || oldText == nil || newText == nil)
-			result = "Error: missing 'path', 'oldText', or 'newText' argument";
-		else
-			result = tool_edit(path, oldText, newText);
-	"multi_edit" =>
-		path := get_string_arg(args_val, "path");
-		edits := args_val.get("edits");
-		if(path == nil || edits == nil)
-			result = "Error: missing 'path' or 'edits' argument";
-		else
-			result = tool_multi_edit(path, edits);
-	"shell" =>
-		cmd := get_string_arg(args_val, "command");
-		timeout := get_int_arg(args_val, "timeout", 0);
-		if(cmd == nil)
-			result = "Error: missing 'command' argument";
-		else
-			result = tool_shell(ctxt, cmd, timeout);
-	"ls" =>
-		path := get_string_arg(args_val, "path");
-		if(path == nil)
-			result = "Error: missing 'path' argument";
-		else
-			result = tool_ls(path);
-	"glob" =>
-		dir := get_string_arg(args_val, "dir");
-		pattern := get_string_arg(args_val, "pattern");
-		if(dir == nil || pattern == nil)
-			result = "Error: missing 'dir' or 'pattern' argument";
-		else
-			result = tool_glob(dir, pattern);
-	"grep" =>
-		pattern := get_string_arg(args_val, "pattern");
-		path := get_string_arg(args_val, "path");
-		if(pattern == nil || path == nil)
-			result = "Error: missing 'pattern' or 'path' argument";
-		else
-			result = tool_grep(ctxt, pattern, path);
-	"skill" =>
-		sname := get_string_arg(args_val, "name");
-		sargs := get_string_arg(args_val, "args");
-		if(sname == nil)
-			result = "Error: missing 'name' argument";
-		else {
-			sk := find_skill(sname);
-			if(sk == nil)
-				result = sys->sprint("Error: no skill named '%s'", sname);
-			else {
-				result = "[skill: " + sk.name + "]\n" + sk.body;
-				if(sargs != nil && len sargs > 0)
-					result += "\n\nArgs: " + sargs;
-			}
-		}
-	* =>
-		result = sys->sprint("Error: Unknown tool '%s'", name);
-	}
-
-	return result;
-}
-
-get_string_arg(args: ref JValue, name: string): string
-{
-	v := args.get(name);
-	if(v != nil && v.isstring()) {
-		pick sval := v {
-		String =>
-			return sval.s;
-		}
-	}
-	return nil;
-}
-
-get_int_arg(args: ref JValue, name: string, dflt: int): int
-{
-	v := args.get(name);
-	if(v == nil)
-		return dflt;
-	if(v.isint()) {
-		pick iv := v {
-		Int =>
-			return int iv.value;
-		}
-	}
-	if(v.isstring()) {
-		pick sv := v {
-		String =>
-			(i, rest) := str->toint(sv.s, 10);
-			if(len rest < len sv.s)
-				return i;
-		}
-	}
-	return dflt;
-}
-
-read_all(path: string): (string, string)
-{
-	fd := sys->open(path, Sys->OREAD);
-	if(fd == nil)
-		return (nil, sys->sprint("Could not open %s: %r", path));
-	out := "";
-	chunk := array[8192] of byte;
-	for(;;) {
-		n := sys->read(fd, chunk, len chunk);
-		if(n < 0)
-			return (nil, sys->sprint("read error: %r"));
-		if(n == 0)
-			break;
-		out += string chunk[0:n];
-	}
-	return (out, nil);
-}
-
-tool_read(path: string, offset: int, limit: int): string
-{
-	bfd := bufio->open(path, Sys->OREAD);
-	if(bfd == nil)
-		return sys->sprint("Error: Could not open file %s: %r", path);
-
-	if(offset < 1)
-		offset = 1;
-	if(limit <= 0)
-		limit = 2000;
-
-	out := "";
-	lineno := 0;
-	emitted := 0;
-	for(;;) {
-		line := bfd.gets('\n');
-		if(line == nil)
-			break;
-		lineno++;
-		if(lineno < offset)
-			continue;
-		out += line;
-		emitted++;
-		if(emitted >= limit)
-			break;
-	}
-	bfd.close();
-
-	if(lineno == 0)
-		return "File is empty.";
-	if(emitted == 0)
-		return sys->sprint("No lines in range: file has %d lines, offset=%d.", lineno, offset);
-	return out;
-}
-
-tool_write(path: string, content: string): string
-{
-	fd := sys->open(path, Sys->OWRITE | Sys->OTRUNC);
-	if(fd == nil)
-		fd = sys->open(path, Sys->OWRITE);
-	if(fd == nil) {
-		mkdirs(path);
-		fd = sys->create(path, Sys->OWRITE, 8r666);
-	}
-	if(fd == nil)
-		return sys->sprint("Error: Could not open or create file %s: %r", path);
-
-	buf := array of byte content;
-	n := sys->write(fd, buf, len buf);
-	if(n < 0)
-		return sys->sprint("Error writing to file: %r");
-
-	return "File written successfully.";
-}
-
-tool_edit(path: string, oldText: string, newText: string): string
-{
-	(content, err) := read_all(path);
-	if(err != nil)
-		return "Error: " + err;
-
-	(a, b) := str->splitstrl(content, oldText);
-	if(b == nil || len b == 0)
-		return "Error: oldText not found in file.";
-
-	after := b[len oldText:];
-	(nil, b2) := str->splitstrl(after, oldText);
-	if(b2 != nil && len b2 > 0)
-		return sys->sprint("Error: oldText matches more than once in %s; provide more surrounding context to make it unique.", path);
-
-	new_content := a + newText + after;
-
-	return tool_write(path, new_content);
-}
-
-tool_multi_edit(path: string, edits: ref JValue): string
-{
-	if(edits == nil || !edits.isarray())
-		return "Error: 'edits' must be a JSON array of {oldText, newText} objects";
-
-	arr: array of ref JValue;
-	pick ev := edits {
-	Array =>
-		arr = ev.a;
-	}
-
-	(content, err) := read_all(path);
-	if(err != nil)
-		return "Error: " + err;
-
-	for(i := 0; i < len arr; i++) {
-		e := arr[i];
-		if(e == nil || !e.isobject())
-			return sys->sprint("Error: edit %d is not an object", i);
-		oldText := get_string_arg(e, "oldText");
-		newText := get_string_arg(e, "newText");
-		if(oldText == nil || newText == nil)
-			return sys->sprint("Error: edit %d missing oldText or newText", i);
-
-		(a, b) := str->splitstrl(content, oldText);
-		if(b == nil || len b == 0)
-			return sys->sprint("Error: edit %d oldText not found", i);
-		after := b[len oldText:];
-		(nil, b2) := str->splitstrl(after, oldText);
-		if(b2 != nil && len b2 > 0)
-			return sys->sprint("Error: edit %d oldText matches more than once; provide more context", i);
-		content = a + newText + after;
-	}
-
-	return tool_write(path, content);
-}
+# --- Single Tool: Inferno shell -----------------------------------------
 
 tool_shell(ctxt: ref Draw->Context, cmd: string, timeout: int): string
 {
-	logf(sys->sprint("Running shell command: %s\n", cmd));
-
-	tmp := "/tmp/sh_out_" + string sys->millisec();
+	tmp := "/tmp/claw_sh_" + string sys->millisec();
 	full := "{ " + cmd + " } > " + tmp + " >[2=1]";
 
 	res: string;
 	if(timeout <= 0) {
 		res = sh->system(ctxt, full);
-	}
-	else {
+	} else {
 		done := chan[1] of string;
 		timer := chan[1] of int;
 		spawn run_shell(ctxt, full, done);
 		spawn timer_fn(timeout * 1000, timer);
 		alt {
-			r := <-done =>
-				res = r;
-			<-timer =>
-				sys->remove(tmp);
-				return sys->sprint("Error: command timed out after %ds", timeout);
+		r := <-done =>
+			res = r;
+		<-timer =>
+			sys->remove(tmp);
+			return sys->sprint("Error: command timed out after %ds", timeout);
 		}
 	}
 
 	(output, rerr) := read_all(tmp);
 	sys->remove(tmp);
-	if(rerr != nil)
+	if(rerr != nil || output == nil)
 		output = "";
 
 	if(res != nil)
 		return "Exit Status: " + res + "\n" + output;
-
 	if(len output == 0)
-		return "Command executed with no output.";
+		return "(no output)";
 	return output;
 }
 
 run_shell(ctxt: ref Draw->Context, cmd: string, done: chan of string)
 {
-	r := sh->system(ctxt, cmd);
-	done <-= r;
+	done <-= sh->system(ctxt, cmd);
 }
 
 timer_fn(ms: int, c: chan of int)
@@ -889,164 +726,89 @@ timer_fn(ms: int, c: chan of int)
 	c <-= 1;
 }
 
-tool_ls(path: string): string
-{
-	(ok, d) := sys->stat(path);
-	if(ok < 0)
-		return sys->sprint("Error: stat %s: %r", path);
-	if((d.mode & Sys->DMDIR) == 0)
-		return fmt_dir_entry(d) + "\n";
+# --- llmfs Native Protocol Helpers --------------------------------------
 
-	fd := sys->open(path, Sys->OREAD);
+native_tools_md(): string
+{
+	return
+		"# shell\n" +
+		"Execute an Inferno sh command in the current 9P namespace and return combined stdout and stderr. " +
+		"Use single quotes '...' for strings containing '=' or '#'.\n" +
+		"```json\n" +
+		"{\"type\":\"object\"," +
+		"\"properties\":{" +
+		"\"command\":{\"type\":\"string\",\"description\":\"Inferno sh command to execute\"}," +
+		"\"timeout\":{\"type\":\"integer\",\"description\":\"Optional timeout in seconds; 0 = no timeout\"}" +
+		"},\"required\":[\"command\"]}\n" +
+		"```\n";
+}
+
+setup_native_session(sys_prompt: string): int
+{
+	base := sys->sprint("/n/llm/%s", llmconn);
+	if(write_full(base + "/system", sys_prompt) != nil)
+		return 0;
+	if(write_full(base + "/tools", native_tools_md()) != nil)
+		return 0;
+	return 1;
+}
+
+# Match llmfs.b newturn(): smallest non-negative integer not present in messages/.
+next_free_turn(): int
+{
+	mdir := sys->sprint("/n/llm/%s/messages", llmconn);
+	fd := sys->open(mdir, Sys->OREAD);
 	if(fd == nil)
-		return sys->sprint("Error: open %s: %r", path);
-
-	out := "";
-	for(;;) {
-		(n, a) := sys->dirread(fd);
-		if(n <= 0)
-			break;
-		for(i := 0; i < len a; i++)
-			out += fmt_dir_entry(a[i]) + "\n";
-	}
-	if(out == "")
-		return "Directory is empty.\n";
-	return out;
-}
-
-fmt_dir_entry(d: Sys->Dir): string
-{
-	kind := "-";
-	if((d.mode & Sys->DMDIR) != 0)
-		kind = "d";
-	return sys->sprint("%s %8bd %s", kind, d.length, d.name);
-}
-
-tool_glob(dir: string, pattern: string): string
-{
-	matches := glob_walk(dir, pattern, nil);
-	if(matches == nil)
-		return "No matches.\n";
-	out := "";
-	count := 0;
-	truncated := 0;
-	while(matches != nil) {
-		if(count >= 500) {
-			truncated = 1;
-			break;
-		}
-		out += hd matches + "\n";
-		matches = tl matches;
-		count++;
-	}
-	if(truncated)
-		out += "... (truncated at 500 results)\n";
-	return out;
-}
-
-glob_walk(dir: string, pattern: string, acc: list of string): list of string
-{
-	fd := sys->open(dir, Sys->OREAD);
-	if(fd == nil)
-		return acc;
+		return 0;
+	used := array[64] of { * => 0 };
 	for(;;) {
 		(n, a) := sys->dirread(fd);
 		if(n <= 0)
 			break;
 		for(i := 0; i < len a; i++) {
-			name := a[i].name;
-			full := dir;
-			if(len full > 0 && full[len full - 1] != '/')
-				full += "/";
-			full += name;
-			if((a[i].mode & Sys->DMDIR) != 0)
-				acc = glob_walk(full, pattern, acc);
-			else if(glob_match(pattern, name))
-				acc = full :: acc;
+			nm := a[i].name;
+			if(nm == "clone")
+				continue;
+			idx := int nm;
+			if(idx >= 0 && string idx == nm) {
+				if(idx >= len used) {
+					nu := array[idx + 64] of { * => 0 };
+					nu[0:] = used;
+					used = nu;
+				}
+				used[idx] = 1;
+			}
 		}
 	}
-	return acc;
+	for(i := 0; i < len used; i++)
+		if(!used[i])
+			return i;
+	return len used;
 }
 
-glob_match(pat: string, name: string): int
+alloc_turn(): int
 {
-	if(pat == "*")
-		return 1;
-	if(len pat >= 2 && pat[0] == '*') {
-		suf := pat[1:];
-		if(str->contains(suf, "*"))
-			return pat == name;
-		if(len name < len suf)
-			return 0;
-		return name[len name - len suf:] == suf;
-	}
-	if(len pat >= 2 && pat[len pat - 1] == '*') {
-		pre := pat[0:len pat - 1];
-		if(len name < len pre)
-			return 0;
-		return name[0:len pre] == pre;
-	}
-	return pat == name;
+	cfd := sys->open(sys->sprint("/n/llm/%s/messages/clone", llmconn), Sys->OREAD);
+	if(cfd == nil)
+		return -1;
+	buf := array[16] of byte;
+	n := sys->read(cfd, buf, len buf);
+	if(n <= 0)
+		return -1;
+	return int trimws(string buf[0:n]);
 }
 
-tool_grep(ctxt: ref Draw->Context, pattern: string, path: string): string
+write_field(turn: int, field, value: string): int
 {
-	cmd := "grep -n " + shquote(pattern) + " " + shquote(path);
-	return tool_shell(ctxt, cmd, 0);
+	return write_full(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field), value) == nil;
 }
 
-shquote(s: string): string
+read_field(turn: int, field: string): string
 {
-	out := "'";
-	for(i := 0; i < len s; i++) {
-		if(s[i] == '\'')
-			out += "'\\''";
-		else
-			out += s[i:i+1];
-	}
-	out += "'";
-	return out;
-}
-
-mkdirs(path: string): int
-{
-	(n, parts) := sys->tokenize(path, "/");
-	if(n <= 1)
-		return 1;
-
-	dir := "";
-	if(path != nil && path[0] == '/')
-		dir = "/";
-
-	while(parts != nil && tl parts != nil) {
-		p := hd parts;
-		if(dir == "/")
-			dir += p;
-		else if(dir != "")
-			dir += "/" + p;
-		else
-			dir = p;
-
-		(opt, d) := sys->stat(dir);
-		if(opt < 0) {
-			fd := sys->create(dir, Sys->OREAD, Sys->DMDIR | 8r777);
-			if(fd == nil)
-				return 0;
-			fd = nil;
-		}
-		else if((d.mode & Sys->DMDIR) == 0) {
-			return 0;
-		}
-		parts = tl parts;
-	}
-	return 1;
-}
-
-append_msg(l: list of ref Message, m: ref Message): list of ref Message
-{
-	if(l == nil)
-		return m::nil;
-	return hd l::append_msg(tl l, m);
+	(s, nil) := read_all(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
+	if(s == nil)
+		return "";
+	return s;
 }
 
 send_reset()
@@ -1075,40 +837,22 @@ write_full(path: string, text: string): string
 	return nil;
 }
 
-setup_native_session(sys_prompt: string): int
+read_all(path: string): (string, string)
 {
-	base := sys->sprint("/n/llm/%s", llmconn);
-	if(write_full(base + "/system", sys_prompt) != nil)
-		return 0;
-	if(write_full(base + "/tools", native_tools_md()) != nil)
-		return 0;
-	last_turn = -1;
-	return 1;
-}
-
-alloc_turn(): int
-{
-	cfd := sys->open(sys->sprint("/n/llm/%s/messages/clone", llmconn), Sys->OREAD);
-	if(cfd == nil)
-		return -1;
-	buf := array[16] of byte;
-	n := sys->read(cfd, buf, len buf);
-	if(n <= 0)
-		return -1;
-	return int string buf[0:n];
-}
-
-write_field(turn: int, field, value: string): int
-{
-	return write_full(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field), value) == nil;
-}
-
-read_field(turn: int, field: string): string
-{
-	(s, nil) := read_all(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
-	if(s == nil)
-		return "";
-	return s;
+	fd := sys->open(path, Sys->OREAD);
+	if(fd == nil)
+		return (nil, sys->sprint("open %s: %r", path));
+	out := "";
+	chunk := array[8192] of byte;
+	for(;;) {
+		n := sys->read(fd, chunk, len chunk);
+		if(n < 0)
+			return (nil, sys->sprint("read %s: %r", path));
+		if(n == 0)
+			break;
+		out += string chunk[0:n];
+	}
+	return (out, nil);
 }
 
 parse_tool_calls(s: string): (list of ref ToolCall, string)
@@ -1156,96 +900,98 @@ parse_tool_calls(s: string): (list of ref ToolCall, string)
 	return (rev, nil);
 }
 
-native_tools_md(): string
+get_string_arg(args: ref JValue, name: string): string
 {
-	return
-		"# read\nRead a text file. Returns lines [offset .. offset+limit-1] (1-indexed).\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}\n```\n\n" +
-		"# write\nWrite content to a file or Styx control file (e.g. /n/worktop/ctl, /n/tts/text). Creates parent dirs if needed.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}\n```\n\n" +
-		"# edit\nReplace unique exact oldText with newText in a file.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"path\",\"oldText\",\"newText\"]}\n```\n\n" +
-		"# multi_edit\nApply several exact edits to one file atomically.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"]}}},\"required\":[\"path\",\"edits\"]}\n```\n\n" +
-		"# shell\nExecute an Inferno sh command and return combined stdout and stderr.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"command\"]}\n```\n\n" +
-		"# ls\nList a directory or stat a file.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}\n```\n\n" +
-		"# glob\nRecursively find files matching a basename pattern under dir.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}\n```\n\n" +
-		"# grep\nRegex search via Inferno grep.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\",\"path\"]}\n```\n\n" +
-		"# skill\nLoad a named skill's full instructions from /lib/claw/skills.\n```json\n" +
-		"{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"name\"]}\n```\n";
+	if(args == nil)
+		return nil;
+	v := args.get(name);
+	if(v != nil && v.isstring()) {
+		pick sval := v {
+		String =>	return sval.s;
+		}
+	}
+	return nil;
 }
 
-build_prompt(sys_prompt: string, history: list of ref Message): string
+get_int_arg(args: ref JValue, name: string, dflt: int): int
+{
+	if(args == nil)
+		return dflt;
+	v := args.get(name);
+	if(v == nil)
+		return dflt;
+	if(v.isint()) {
+		pick iv := v {
+		Int =>	return int iv.value;
+		}
+	}
+	if(v.isstring()) {
+		pick sv := v {
+		String =>
+			(i, rest) := str->toint(sv.s, 10);
+			if(len rest < len sv.s)
+				return i;
+		}
+	}
+	return dflt;
+}
+
+# --- Legacy data-only fallback ------------------------------------------
+
+append_msg(l: list of ref Message, m: ref Message): list of ref Message
+{
+	if(l == nil)
+		return m :: nil;
+	return hd l :: append_msg(tl l, m);
+}
+
+build_legacy_prompt(sys_prompt: string, history: list of ref Message): string
 {
 	p := "<start_of_turn>user\n" + sys_prompt + "\n";
-
 	in_user := 1;
-
-	q := history;
-	while(q != nil) {
+	for(q := history; q != nil; q = tl q) {
 		m := hd q;
-		role := m.role;
-		
-		if (role == "user") {
-			if (!in_user) {
+		if(m.role == "user") {
+			if(!in_user) {
 				p += "<start_of_turn>user\n";
 				in_user = 1;
 			}
 			p += m.content + "\n";
 		} else {
-			if (in_user) {
+			if(in_user) {
 				p += "<end_of_turn>\n";
 				in_user = 0;
 			}
 			p += "<start_of_turn>model\n" + m.content + "<end_of_turn>\n";
 		}
-		q = tl q;
 	}
-	
-	if (in_user) {
+	if(in_user)
 		p += "<end_of_turn>\n";
-	}
-
-	p += "<start_of_turn>model\n";
-	return p;
+	return p + "<start_of_turn>model\n";
 }
 
-# 1 char roughly 0.3 tokens
-enforce_context_limit(sys_prompt: string, history: list of ref Message): list of ref Message
+pump_legacy(ctxt: ref Draw->Context, outpath: string): (int, string, string)
 {
-	for(;;) {
-		total_len := len sys_prompt;
-
-		q := history;
-		while(q != nil) {
-			m := hd q;
-			total_len += len m.role + len m.content + 40;
-			# some buffer for formatting
-			q = tl q;
+	(full_msg, err) := read_all(outpath);
+	if(err != nil || full_msg == nil)
+		return (0, "", "");
+	(before, tail) := str->splitstrl(full_msg, "```json");
+	if(tail != nil && len tail > 7) {
+		rest := tail[7:];
+		(jbody, endt) := str->splitstrl(rest, "```");
+		if(endt != nil && len endt >= 3) {
+			b := bufio->aopen(array of byte jbody);
+			(jv, jerr) := json->readjson(b);
+			if(jerr == nil && jv != nil) {
+				args := jv.get("arguments");
+				cmd := get_string_arg(args, "command");
+				timeout := get_int_arg(args, "timeout", 0);
+				if(cmd != nil)
+					return (1, full_msg, tool_shell(ctxt, cmd, timeout));
+			}
 		}
-
-		est_tokens := total_len / 3;
-		if(est_tokens < max_context || history == nil)
-			break;
-
-		# pop oldest history element
-		history = tl history;
 	}
-	return history;
-}
-
-log_transcript(prompt: string)
-{
-	logfd := sys->open("transcript.log", Sys->OWRITE);
-	if(logfd == nil)
-		logfd = sys->create("transcript.log", Sys->OWRITE, 8r666);
-	if(logfd != nil) {
-		sys->seek(logfd, big 0, Sys->SEEKEND);
-		# We can use the current time if we load Daytime or just a separator
-		sys->fprint(logfd, "========== PROMPT ==========\n%s\n============================\n\n", prompt);
-	}
+	if(!quietmode)
+		sys->print("%s\n", before);
+	return (0, full_msg, "");
 }
