@@ -1,37 +1,65 @@
 ---
 name: registry
-description: Discover and register services via the Inferno registry — find who offers what, or advertise a new service.
-trigger: user asks to find a service, list services, register a service, or watch for new services
+description: Discover, mount, and register Inferno network services via /mnt/registry (fs, llm, tts, stt, audio, camera, projector/worktop, rcpu, hbmenu).
+trigger: user asks what services exist, wants to find/mount/register a service, or needs a network device address
 user-invocable: true
 ---
 
-# Skill: registry — service discovery
+# Skill: registry — Inferno Service Discovery (`registry(4)`)
 
-`registry(4)` is a simple key-value directory for network services. It's usually mounted at `/mnt/registry`.
+The Inferno registry (`ndb/registry`) is a Styx key-value directory of all active services and hardware nodes on the LAN. It is normally mounted at `/mnt/registry` (default address `tcp!192.168.0.201!6675`, `auth none`).
 
-## Files
+## Mounting & Inspecting
 
+```sh
+# Mount registry if /mnt/registry/index is not already present:
+or {ftest -e /mnt/registry/index} {mount -A tcp!192.168.0.201!6675 /mnt/registry}
+
+# List all registered services (first token is the dial address, followed by key value pairs):
+cat /mnt/registry/index
+
+# Query by attribute using ndb/regquery:
+ndb/regquery resource projector
+ndb/regquery resource camera
+ndb/regquery resource audio
 ```
-new     # write: announce a new service (attributes as text)
-find    # write a query, then read results
-index   # read: full list of current services with attributes
-event   # read blocks; one line per registry change
+
+## Registry Files (`/mnt/registry`)
+
+- `index` (read): snapshot of all current services, one per line (`<dialaddr> <k1> <v1> <k2> <v2> ...`).
+- `find` (write query, read matches on same fd): server-side filtered lookup (`ndb/regquery` wraps this).
+- `new` (write): announce a service; include `persist 1` to keep the entry registered after closing the fd.
+- `event` (read): blocks until a service is added or removed.
+
+## Known LAN Services & Resource Types
+
+Each line in `/mnt/registry/index` starts with a dial string `tcp!<ip>!<port>` and space-separated `key value` attributes (NOT `key=val`).
+
+| `resource` | Typical Role | Attributes to Check | Typical Mount / Protocol |
+| :--- | :--- | :--- | :--- |
+| `projector` | Retained-mode wall/worktop projector (`worktopfs(4)`) | `service worktop`, `size 1360x768`, `proto styx` | `mount -A <addr> /n/worktop` (see `worktop.md`) |
+| `camera` | Live V4L2 JPEG camera (`camfs(4)`) | `model c930e`, `file image.jpg`, `proto styx` | `mount -A <addr> /n/camera` (see `camera.md`) |
+| `audio` | Audio hardware (`#A`) | **Check `speaker` vs `mic`!** Pico W audioboard has `speaker max98357a mic inmp441`; webcam node has `mic c930e` only (no speaker). | `mount -A <addr> /n/audio` (see `speech.md`) |
+| `tts` | Piper text-to-speech (`ttsfs(4)`) | `engine piper`, `rate 22050`, `proto styx` | `mount -A <addr> /n/tts` (see `speech.md`) |
+| `stt` | Whisper speech-to-text (`sttfs(4)`) | `engine whisper`, `rate 16000`, `proto styx` | `mount -A <addr> /n/stt` (see `speech.md`) |
+| `llm` | OpenRouter LLM filesystem (`llmfs(4)`) | `provider openrouter`, `proto styx` | `mount -A <addr> /n/llm` (see `llmfs.md`) |
+| `fs` | Noauth Inferno fileservice | `export /`, `proto styx` | `mount -A <addr> /n/fs` |
+| `rcpu` | Unauthenticated remote Inferno shell | `proto rstyxd` | `rcpu` / `rstyx` |
+| `hbmenu` | Houseboy interactive menu | `proto rstyxd` | Houseboy client |
+
+## Mounting & Announcing Examples
+
+```sh
+# Mount any Styx service discovered from /mnt/registry/index:
+mkdir -p /n/worktop
+mount -A tcp!192.168.0.25!6668 /n/worktop
+
+# Announce a new persistent Styx service:
+echo 'tcp!192.168.0.201!6690 resource demo proto styx auth none description ''example service'' persist 1' > /mnt/registry/new
 ```
 
-## Reading what's registered
+## Notes
 
-- **Everything:** `read` on `/mnt/registry/index`.
-- **Filtered:** write `svcname proto=tcp` (or any `attr=val` pairs) to `/mnt/registry/find`, then `read` the same fd — most of the time the `shell` form is easier: `echo 'proto=tcp' > /mnt/registry/find; cat /mnt/registry/find`.
-
-## Announcing a service
-
-Write a line like `svcname proto=tcp addr=tcp!host!port persist=1` to `/mnt/registry/new` via `shell`. `persist=1` survives restarts.
-
-## Watching for changes
-
-Open `/mnt/registry/event` and `read` a single line — it blocks until something is added or removed. Use this sparingly; prefer `index` snapshots for one-shot questions.
-
-## Typical uses
-
-- "What IRC servers are registered?" → `read` index, grep for `irc`.
-- "Point me at the authoritative llmfs" → find by attribute, parse the `addr=…` field.
+- Always check `/mnt/registry/index` rather than hardcoding IPs — nodes like the Pico W (`sysname ipico`) come and go dynamically.
+- For `resource audio`, verify the entry has a `speaker` attribute before writing TTS/PCM audio to it; mic-only nodes (`mic c930e` without `speaker`) have no speaker output.
+- See `man 4 registry` for full specification.

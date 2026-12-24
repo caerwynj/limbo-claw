@@ -38,3 +38,5 @@ echo 'melody' > /n/audio/audioctl
 dd -if /n/audio/audio -of /n/stt/audio -bs 1024 -count 96
 cat /n/stt/text
 ```
+
+See `man 4 ttsfs`, `man 4 sttfs`, and `man 1 voice`.

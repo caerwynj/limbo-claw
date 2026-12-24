@@ -34,7 +34,7 @@ echo 'Translate to Welsh: Hello, world.' > /n/llm/$conn/data
 cat /n/llm/$conn/data
 ```
 
-You can do the same more surgically by using the `write` tool on `/n/llm/<N>/data` and then `read` on the same path.
+See `man 4 llmfs` for the multi-turn `messages/` and `tools` interface.
 
 ## Notes
 
