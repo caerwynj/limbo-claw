@@ -36,9 +36,27 @@ Skill: adt
 	path:          string;
 };
 
+ToolCall: adt
+{
+	id:   string;
+	name: string;
+	args: ref JValue;
+};
+
 llmconn: string = "0";
 max_context: int = 1024*64;
 skills: list of ref Skill = nil;
+quietmode: int = 0;
+use_native_tools: int = 0;
+last_turn: int = -1;
+
+logf(s: string)
+{
+	if(quietmode)
+		sys->fprint(sys->fildes(2), "%s", s);
+	else
+		sys->print("%s", s);
+}
 
 init(ctxt: ref Draw->Context, argv: list of string)
 {
@@ -52,13 +70,19 @@ init(ctxt: ref Draw->Context, argv: list of string)
 
 	if(argv != nil)
 		argv = tl argv;
+	while(argv != nil && len hd argv > 1 && (hd argv)[0] == '-') {
+		opt := hd argv;
+		argv = tl argv;
+		if(opt == "-q")
+			quietmode = 1;
+	}
 	if(argv != nil) {
 		llmconn = hd argv;
 	}
 	else {
 		cfd := sys->open("/n/llm/clone", Sys->OREAD);
 		if(cfd == nil) {
-			sys->print("Error: Could not open /n/llm/clone: %r\n");
+			logf(sys->sprint("Error: Could not open /n/llm/clone: %r\n"));
 			return;
 		}
 		buf := array[32] of byte;
@@ -66,18 +90,34 @@ init(ctxt: ref Draw->Context, argv: list of string)
 		if(n > 0)
 			llmconn = string buf[0:n];
 		else {
-			sys->print("Error reading /n/llm/clone\n");
+			logf("Error reading /n/llm/clone\n");
 			return;
 		}
-		sys->print("Acquired active session connection from clone.\n");
+		logf("Acquired active session connection from clone.\n");
 	}
 
-	sys->print("Starting Agent loop on connection /n/llm/%s\n", llmconn);
+	logf(sys->sprint("Starting Agent loop on connection /n/llm/%s\n", llmconn));
 
 	fetch_info();
 	load_skills();
 
+	use_native_tools = (sys->stat(sys->sprint("/n/llm/%s/tools", llmconn)).t0 >= 0 &&
+		sys->stat(sys->sprint("/n/llm/%s/messages", llmconn)).t0 >= 0);
+
 	sys_prompt := build_system_prompt();
+	if(quietmode) {
+		if(use_native_tools)
+			sys_prompt += "\n\n## Voice Output Mode\nYou are responding via a voice interface. Use your tools to inspect or control anything in the Inferno namespace (/mnt/registry, /n/worktop, /n/audio, /n/camera, /n/tts, /n/stt, etc.) before answering. When all tool calls are done, output your final spoken reply as 1 to 3 concise plain spoken sentences without markdown, asterisks, or bullet points.\n";
+		else
+			sys_prompt += "\n\n## Voice Output Mode\nYou are responding via a voice interface. Whenever the user asks to inspect or control anything in the Inferno namespace (/mnt/registry, /n/worktop, /n/audio, /n/camera, /n/tts, /n/stt, etc.), IMMEDIATELY invoke tools using ```json blocks first (never just announce that you will check or do something without a tool call). Only AFTER all tool calls finish, output your final spoken reply as 1 to 3 concise plain spoken sentences without markdown, asterisks, or bullet points.\n";
+	}
+	if(use_native_tools) {
+		send_reset();
+		if(!setup_native_session(sys_prompt)) {
+			logf("Warning: failed to set up native llmfs tools session; falling back to data mode.\n");
+			use_native_tools = 0;
+		}
+	}
 	agent_loop(ctxt, sys_prompt);
 }
 
@@ -99,7 +139,7 @@ fetch_info()
 				while(len val > 0 && (val[0] == ' ' || val[0] == '\t'))
 					val = val[1:];
 				max_context = int val;
-				sys->print("Loaded context length: %d\n", max_context);
+				logf(sys->sprint("Loaded context length: %d\n", max_context));
 				break;
 			}
 			lines = tl lines;
@@ -109,12 +149,12 @@ fetch_info()
 
 build_system_prompt(): string
 {
-	sys->print("Reading SOUL.md...\n");
+	logf("Reading SOUL.md...\n");
 	soul := read_clawfile("SOUL.md");
 	if(soul == nil || len soul == 0)
 		soul = "You are Claw, a Limbo-native agent running on Inferno OS. You think in namespaces and 9P: most services you use — IRC, auth, registry, other LLMs — appear as fileservers mounted somewhere in /n or /mnt. Prefer reading, writing, and cat'ing files over bespoke protocols.";
 
-	sys->print("Reading tools.md...\n");
+	logf("Reading tools.md...\n");
 	tools_doc := read_clawfile("tools.md");
 	if(tools_doc == nil || len tools_doc == 0) {
 		tools_doc = "## Tools\n\n" +
@@ -144,10 +184,13 @@ build_system_prompt(): string
 		}
 	}
 
+	if(use_native_tools)
+		return soul + "\n\n" + idx;
+
 	proto := "\n\n## Tool-call protocol\n\n" +
 		"To invoke a tool, output a raw JSON block wrapped in exactly ```json and ```:\n" +
 		"```json\n{\"name\": \"shell\", \"arguments\": {\"command\": \"ls /n\"}}\n```\n" +
-		"Only one tool call per turn. After the tool result arrives as a `<tool_result>` message, continue the task.\n";
+		"Only one tool call per turn. Do NOT merely narrate what you plan to do — if a tool is needed, emit the ```json block immediately. After the tool result arrives as a `<tool_result>` message, continue the task.\n";
 
 	return soul + "\n\n" + tools_doc + idx + proto;
 }
@@ -171,7 +214,7 @@ load_skills()
 		dir = "./skills";
 		fd = sys->open(dir, Sys->OREAD);
 		if(fd == nil) {
-			sys->print("No skills directory at /lib/claw/skills or ./skills.\n");
+			logf("No skills directory at /lib/claw/skills or ./skills.\n");
 			return;
 		}
 	}
@@ -204,9 +247,9 @@ load_skills()
 	}
 
 	if(count == 0)
-		sys->print("Skills directory %s is empty.\n", dir);
+		logf(sys->sprint("Skills directory %s is empty.\n", dir));
 	else
-		sys->print("Loaded %d skills from %s: %s\n", count, dir, names);
+		logf(sys->sprint("Loaded %d skills from %s: %s\n", count, dir, names));
 }
 
 load_skill_file(path: string): ref Skill
@@ -284,7 +327,8 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 	history: list of ref Message = nil;
 
 	for(;;) {
-		sys->print("\n> ");
+		if(!quietmode)
+			sys->print("\n> ");
 		input := stdin.gets('\n');
 		if(input == nil)
 			break;
@@ -335,20 +379,81 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 				input += "\n\nArgs: " + sargs;
 		}
 
+		if(use_native_tools) {
+			ut := alloc_turn();
+			if(ut < 0) {
+				logf("Error: could not allocate llmfs turn\n");
+				continue;
+			}
+			write_field(ut, "role", "user");
+			write_field(ut, "content", input);
+			last_turn = ut;
+			log_transcript("user: " + input);
+
+			for(;;) {
+				logf("[Trace] Sending native llmfs request...\n");
+				err := write_full(sys->sprint("/n/llm/%s/ctl", llmconn), "send");
+				if(err != nil) {
+					logf(sys->sprint("Error: ctl send failed: %s\n", err));
+					break;
+				}
+				asst := last_turn + 1;
+				finish := read_field(asst, "finish_reason");
+				content := read_field(asst, "content");
+				last_turn = asst;
+				log_transcript("assistant: " + content);
+
+				if(finish == "tool_calls") {
+					tc_text := read_field(asst, "tool_calls");
+					(calls, perr) := parse_tool_calls(tc_text);
+					if(perr != nil) {
+						logf(sys->sprint("[tool_calls parse error: %s]\n", perr));
+						break;
+					}
+					for(cl := calls; cl != nil; cl = tl cl) {
+						call := hd cl;
+						logf(sys->sprint("[tool] %s\n", call.name));
+						res := dispatch_tool(ctxt, call.name, call.args);
+						logf(sys->sprint("Result:\n%s\n", res));
+						tt := alloc_turn();
+						if(tt < 0) {
+							logf("Error: could not allocate tool turn\n");
+							break;
+						}
+						write_field(tt, "role", "tool");
+						write_field(tt, "tool_call_id", call.id);
+						write_field(tt, "content", res);
+						last_turn = tt;
+					}
+					continue;
+				}
+
+				if(quietmode)
+					sys->print("%s\n<<<CLAW_END>>>\n", content);
+				else
+					sys->print("%s\n", content);
+				break;
+			}
+			continue;
+		}
+
 		history = append_msg(history, ref Message("user", input));
 
 		for(;;) {
-			sys->print("[Trace] Enforcing context limit...\n");
+			logf("[Trace] Enforcing context limit...\n");
 			history = enforce_context_limit(sys_prompt, history);
-			sys->print("[Trace] Building prompt...\n");
-			prompt := build_prompt(sys_prompt, history);
 
-			sys->print("[Trace] Sending reset to ctl...\n");
+			outpath := sys->sprint("/n/llm/%s/data", llmconn);
+
+			logf("[Trace] Sending reset to ctl...\n");
 			send_reset();
-			sys->print("[Trace] Opening data file for writing...\n");
-			fd := sys->open(sys->sprint("/n/llm/%s/data", llmconn), Sys->OWRITE);
+
+			logf("[Trace] Building prompt...\n");
+			prompt := build_prompt(sys_prompt, history);
+			logf("[Trace] Opening data file for writing...\n");
+			fd := sys->open(outpath, Sys->OWRITE);
 			if(fd != nil) {
-				sys->print("[Trace] Writing prompt to data via bufio...\n");
+				logf("[Trace] Writing prompt to data via bufio...\n");
 				bfd := bufio->fopen(fd, Sys->OWRITE);
 				if(bfd != nil) {
 					bfd.puts(prompt);
@@ -356,35 +461,38 @@ agent_loop(ctxt: ref Draw->Context, sys_prompt: string)
 					bfd.close();
 				}
 				fd = nil;
-				sys->print("[Trace] Logging transcript...\n");
+				logf("[Trace] Logging transcript...\n");
 				log_transcript(prompt);
 			}
 			else {
-				sys->print("Error writing to data file: %r\n");
+				logf(sys->sprint("Error writing to data file: %r\n"));
 				break;
 			}
 
-			sys->print("[Trace] Pumping assistant...\n");
-			(tool_called, asst_msg, tool_res) := pump_assistant(ctxt);
-			sys->print("[Trace] Pump completed. tool_called: %d\n", tool_called);
+			logf("[Trace] Pumping assistant...\n");
+			(tool_called, asst_msg, tool_res) := pump_assistant(ctxt, outpath);
+			logf(sys->sprint("[Trace] Pump completed. tool_called: %d\n", tool_called));
 			
 			if(len asst_msg > 0)
 				history = append_msg(history, ref Message("assistant", asst_msg));
 
-			if(!tool_called)
+			if(!tool_called) {
+				if(quietmode)
+					sys->print("%s\n<<<CLAW_END>>>\n", asst_msg);
 				break;
+			}
 
-			sys->print("[Trace] Appending tool result to user history...\n");
+			logf("[Trace] Appending tool result to user history...\n");
 			history = append_msg(history, ref Message("user", "\n<tool_result>\n" + tool_res + "\n</tool_result>\n"));
 		}
 	}
 }
 
-pump_assistant(ctxt: ref Draw->Context): (int, string, string)
+pump_assistant(ctxt: ref Draw->Context, outpath: string): (int, string, string)
 {
-	afd := bufio->fopen(sys->open(sys->sprint("/n/llm/%s/data", llmconn), Sys->OREAD), Sys->OREAD);
+	afd := bufio->fopen(sys->open(outpath, Sys->OREAD), Sys->OREAD);
 	if(afd == nil) {
-		sys->print("Error: Could not open assistant output file: %r\n");
+		logf(sys->sprint("Error: Could not open assistant output file %s: %r\n", outpath));
 		return (0, "", "");
 	}
 
@@ -440,7 +548,7 @@ pump_assistant(ctxt: ref Draw->Context): (int, string, string)
 				json_buf = "";
 			}
 
-			if(!capture_mode) {
+			if(!capture_mode && !quietmode) {
 				sys->print("%s", charstr);
 			}
 		}
@@ -452,7 +560,7 @@ pump_assistant(ctxt: ref Draw->Context): (int, string, string)
 
 execute_tool(ctxt: ref Draw->Context, tool_json: string): string
 {
-	sys->print("\n[Executing tool call]\n");
+	logf("\n[Executing tool call]\n");
 	b := bufio->aopen(array of byte tool_json);
 	if(b == nil) {
 		return "Failed to open JSON buffer";
@@ -478,6 +586,13 @@ execute_tool(ctxt: ref Draw->Context, tool_json: string): string
 		return "Tool call missing 'arguments' object";
 	}
 
+	result := dispatch_tool(ctxt, name, args_val);
+	logf(sys->sprint("Result:\n%s\n", result));
+	return result;
+}
+
+dispatch_tool(ctxt: ref Draw->Context, name: string, args_val: ref JValue): string
+{
 	result := "";
 
 	case name {
@@ -557,7 +672,6 @@ execute_tool(ctxt: ref Draw->Context, tool_json: string): string
 		result = sys->sprint("Error: Unknown tool '%s'", name);
 	}
 
-	sys->print("Result:\n%s\n", result);
 	return result;
 }
 
@@ -651,6 +765,8 @@ tool_read(path: string, offset: int, limit: int): string
 tool_write(path: string, content: string): string
 {
 	fd := sys->open(path, Sys->OWRITE | Sys->OTRUNC);
+	if(fd == nil)
+		fd = sys->open(path, Sys->OWRITE);
 	if(fd == nil) {
 		mkdirs(path);
 		fd = sys->create(path, Sys->OWRITE, 8r666);
@@ -725,7 +841,7 @@ tool_multi_edit(path: string, edits: ref JValue): string
 
 tool_shell(ctxt: ref Draw->Context, cmd: string, timeout: int): string
 {
-	sys->print("Running shell command: %s\n", cmd);
+	logf(sys->sprint("Running shell command: %s\n", cmd));
 
 	tmp := "/tmp/sh_out_" + string sys->millisec();
 	full := "{ " + cmd + " } > " + tmp + " >[2=1]";
@@ -938,6 +1054,129 @@ send_reset()
 	cfd := sys->open(sys->sprint("/n/llm/%s/ctl", llmconn), Sys->OWRITE);
 	if(cfd != nil)
 		sys->fprint(cfd, "reset");
+}
+
+write_full(path: string, text: string): string
+{
+	fd := sys->open(path, Sys->OWRITE);
+	if(fd == nil)
+		return sys->sprint("open %s: %r", path);
+	buf := array of byte text;
+	off := 0;
+	while(off < len buf) {
+		chunk := len buf - off;
+		if(chunk > 4096)
+			chunk = 4096;
+		n := sys->write(fd, buf[off:off+chunk], chunk);
+		if(n <= 0)
+			return sys->sprint("write %s: %r", path);
+		off += n;
+	}
+	return nil;
+}
+
+setup_native_session(sys_prompt: string): int
+{
+	base := sys->sprint("/n/llm/%s", llmconn);
+	if(write_full(base + "/system", sys_prompt) != nil)
+		return 0;
+	if(write_full(base + "/tools", native_tools_md()) != nil)
+		return 0;
+	last_turn = -1;
+	return 1;
+}
+
+alloc_turn(): int
+{
+	cfd := sys->open(sys->sprint("/n/llm/%s/messages/clone", llmconn), Sys->OREAD);
+	if(cfd == nil)
+		return -1;
+	buf := array[16] of byte;
+	n := sys->read(cfd, buf, len buf);
+	if(n <= 0)
+		return -1;
+	return int string buf[0:n];
+}
+
+write_field(turn: int, field, value: string): int
+{
+	return write_full(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field), value) == nil;
+}
+
+read_field(turn: int, field: string): string
+{
+	(s, nil) := read_all(sys->sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
+	if(s == nil)
+		return "";
+	return s;
+}
+
+parse_tool_calls(s: string): (list of ref ToolCall, string)
+{
+	if(s == "")
+		return (nil, "empty tool_calls");
+	rb := bufio->aopen(array of byte s);
+	if(rb == nil)
+		return (nil, "bufio aopen failed");
+	(jv, jerr) := json->readjson(rb);
+	if(jerr != nil)
+		return (nil, jerr);
+	if(jv == nil || !jv.isarray())
+		return (nil, "tool_calls not an array");
+	out: list of ref ToolCall;
+	pick av := jv {
+	Array =>
+		for(i := 0; i < len av.a; i++) {
+			el := av.a[i];
+			if(el == nil)
+				continue;
+			id := get_string_arg(el, "id");
+			fn_obj := el.get("function");
+			if(fn_obj == nil)
+				continue;
+			name := get_string_arg(fn_obj, "name");
+			args_text := get_string_arg(fn_obj, "arguments");
+			args: ref JValue;
+			if(args_text != nil && args_text != "") {
+				ab := bufio->aopen(array of byte args_text);
+				if(ab != nil) {
+					(av2, aerr) := json->readjson(ab);
+					if(aerr == nil)
+						args = av2;
+				}
+			}
+			if(args == nil)
+				args = json->jvobject(nil);
+			out = ref ToolCall(id, name, args) :: out;
+		}
+	}
+	rev: list of ref ToolCall;
+	for(; out != nil; out = tl out)
+		rev = hd out :: rev;
+	return (rev, nil);
+}
+
+native_tools_md(): string
+{
+	return
+		"# read\nRead a text file. Returns lines [offset .. offset+limit-1] (1-indexed).\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}\n```\n\n" +
+		"# write\nWrite content to a file or Styx control file (e.g. /n/worktop/ctl, /n/tts/text). Creates parent dirs if needed.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}\n```\n\n" +
+		"# edit\nReplace unique exact oldText with newText in a file.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"path\",\"oldText\",\"newText\"]}\n```\n\n" +
+		"# multi_edit\nApply several exact edits to one file atomically.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"edits\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"oldText\":{\"type\":\"string\"},\"newText\":{\"type\":\"string\"}},\"required\":[\"oldText\",\"newText\"]}}},\"required\":[\"path\",\"edits\"]}\n```\n\n" +
+		"# shell\nExecute an Inferno sh command and return combined stdout and stderr.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout\":{\"type\":\"integer\"}},\"required\":[\"command\"]}\n```\n\n" +
+		"# ls\nList a directory or stat a file.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}\n```\n\n" +
+		"# glob\nRecursively find files matching a basename pattern under dir.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"dir\":{\"type\":\"string\"},\"pattern\":{\"type\":\"string\"}},\"required\":[\"dir\",\"pattern\"]}\n```\n\n" +
+		"# grep\nRegex search via Inferno grep.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\",\"path\"]}\n```\n\n" +
+		"# skill\nLoad a named skill's full instructions from /lib/claw/skills.\n```json\n" +
+		"{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"args\":{\"type\":\"string\"}},\"required\":[\"name\"]}\n```\n";
 }
 
 build_prompt(sys_prompt: string, history: list of ref Message): string
