@@ -43,6 +43,7 @@ Each line in `/mnt/registry/index` starts with a dial string `tcp!<ip>!<port>` a
 | `tts` | Piper text-to-speech (`ttsfs(4)`) | `engine piper`, `rate 22050`, `proto styx` | `mount -A <addr> /n/tts` (see `speech.md`) |
 | `stt` | Whisper speech-to-text (`sttfs(4)`) | `engine whisper`, `rate 16000`, `proto styx` | `mount -A <addr> /n/stt` (see `speech.md`) |
 | `llm` | OpenRouter LLM filesystem (`llmfs(4)`) | `provider openrouter`, `proto styx` | `mount -A <addr> /n/llm` (see `llmfs.md`) |
+| `claw` | Persistent Claw agent daemon (`clawfs(4)`) | `description 'persistent clawfs agent'`, `proto styx` | `mount -A <addr> /n/claw` (`man 4 clawfs`) |
 | `fs` | Noauth Inferno fileservice | `export /`, `proto styx` | `mount -A <addr> /n/fs` |
 | `rcpu` | Unauthenticated remote Inferno shell | `proto rstyxd` | `rcpu` / `rstyx` |
 | `hbmenu` | Houseboy interactive menu | `proto rstyxd` | Houseboy client |
