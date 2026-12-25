@@ -871,6 +871,16 @@ read_field(turn: int, field: string): string
 	return s;
 }
 
+read_field_err(turn: int, field: string): (string, string)
+{
+	(s, err) := read_all(sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
+	if(err != nil)
+		return ("", err);
+	if(s == nil)
+		return ("", nil);
+	return (s, nil);
+}
+
 emit_event(evch: chan of string, line: string)
 {
 	alt {
@@ -935,7 +945,17 @@ worker(workch: chan of ref WorkItem, donech: chan of ref WorkDone, evch: chan of
 				final_err = "ctl send: " + serr;
 				break;
 			}
-			finish := read_field(asst, "finish_reason");
+			(finish, ferr) := read_field_err(asst, "finish_reason");
+			if(ferr != nil || finish == "error") {
+				if(ferr != nil)
+					final_err = "llmfs: " + ferr;
+				else
+					final_err = "llmfs api error";
+				sys->remove(sprint("/n/llm/%s/messages/%d", llmconn, asst));
+				dt := sys->millisec() - t0;
+				db_log_turn(asst, "assistant", "", "", "", "error: " + final_err, dt, last_ctx, cum_cost);
+				break;
+			}
 			content := read_field(asst, "content");
 			tc_text := "";
 			if(finish == "tool_calls")
@@ -949,11 +969,6 @@ worker(workch: chan of ref WorkItem, donech: chan of ref WorkDone, evch: chan of
 			turn_count++;
 			last_ctx = estimate_context_tokens();
 			db_log_turn(asst, "assistant", content, tc_text, "", finish, dt, last_ctx, cum_cost);
-
-			if(finish == "error") {
-				final_err = "llmfs api error";
-				break;
-			}
 
 			if(finish == "tool_calls") {
 				(calls, perr) := parse_tool_calls(tc_text);

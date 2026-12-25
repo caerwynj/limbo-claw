@@ -532,7 +532,17 @@ standalone_turn(ctxt: ref Draw->Context, input: string)
 			logf(sprint("Error: ctl send failed: %s\n", err));
 			break;
 		}
-		finish := read_field(asst, "finish_reason");
+		(finish, ferr) := read_field_err(asst, "finish_reason");
+		if(ferr != nil || finish == "error") {
+			if(ferr != nil)
+				logf(sprint("Error from llmfs: %s\n", ferr));
+			else
+				logf("Error from llmfs: api error\n");
+			sys->remove(sprint("/n/llm/%s/messages/%d", llmconn, asst));
+			if(quietmode)
+				sys->print("\n<<<CLAW_END>>>\n");
+			break;
+		}
 		content := read_field(asst, "content");
 		tc_text := "";
 		if(finish == "tool_calls")
@@ -913,6 +923,14 @@ read_field(turn: int, field: string): string
 	(s, nil) := read_all(sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
 	if(s == nil) return "";
 	return s;
+}
+
+read_field_err(turn: int, field: string): (string, string)
+{
+	(s, err) := read_all(sprint("/n/llm/%s/messages/%d/%s", llmconn, turn, field));
+	if(err != nil) return ("", err);
+	if(s == nil) return ("", nil);
+	return (s, nil);
 }
 
 tool_shell(ctxt: ref Draw->Context, cmd: string, timeout: int): string
